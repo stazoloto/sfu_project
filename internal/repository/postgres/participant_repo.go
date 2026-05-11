@@ -1,12 +1,11 @@
 package postgres
 
 import (
-	"database/sql"
 	"time"
 )
 
 type ParticipantRepo struct {
-	db *sql.DB
+	db DB
 }
 
 func (r *ParticipantRepo) JoinRoom(roomID, userID string) error {

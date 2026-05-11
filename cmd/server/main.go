@@ -1,139 +1,147 @@
 package main
 
 import (
+	"context"
 	"database/sql"
-	"encoding/json"
 	"log"
 	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
-	"github.com/gorilla/websocket"
+	"github.com/gin-gonic/gin"
 	_ "github.com/lib/pq"
-	"github.com/pion/webrtc/v3"
+	"github.com/redis/go-redis/v9"
+	"go.uber.org/zap"
 
-	repo "github.com/stazoloto/sfu_project/internal/repository/postgres"
-	"github.com/stazoloto/sfu_project/internal/service"
-	"github.com/stazoloto/sfu_project/internal/sfu"
+	"github.com/stazoloto/zync/config"
+	"github.com/stazoloto/zync/internal/handlers"
+	"github.com/stazoloto/zync/internal/infrastructure/sfu"
+	postgresRepo "github.com/stazoloto/zync/internal/repository/postgres"
+	redisRepo "github.com/stazoloto/zync/internal/repository/redis"
+	"github.com/stazoloto/zync/internal/service"
+	"github.com/stazoloto/zync/pkg/email"
+	"github.com/stazoloto/zync/pkg/jwt"
 )
 
-var up = websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
-
 func main() {
-	db, err := sql.Open("postgres", "postgres://sfu_user:sfu_pswrd@localhost:5432/sfu_db?sslmode=disable")
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	cfg, err := config.Load()
+	if err != nil {
+		log.Fatalf("config load error: %s", err)
+	}
+	defer cfg.Logger.Sync()
+
+	// Проверяем соединение с базой данных
+	db, err := sql.Open("postgres", cfg.DBURL)
 	if err != nil {
 		log.Fatal("database initialize error")
 	}
 
 	if err = db.Ping(); err != nil {
-		log.Printf("database ping error: %s", err)
+		log.Fatalf("database ping error: %v", err)
 	}
 
-	repos := repo.New(db)
+	// Проверяем соединение с Redis
+	rdb := redis.NewClient(&redis.Options{Addr: cfg.RedisURL})
+	if err := rdb.Ping(ctx).Err(); err != nil {
+		log.Fatalf("redis ping error: %v", err)
+	}
+
+	redisRepos := redisRepo.New(rdb)
+
+	postgresRepos := postgresRepo.New(db)
 	roomService := service.NewRoomService(
-		repos.Users,
-		repos.Rooms,
-		repos.Participants,
+		postgresRepos.Users,
+		postgresRepos.Rooms,
+		postgresRepos.Participants,
+		redisRepos.Presence,
+		redisRepos.PubSub, // chatPublisher
+		redisRepos.PubSub, // chatSubscriber
+		cfg.Logger,
 	)
 
-	s := sfu.NewSFU()
+	jwtManager := jwt.NewManager([]byte(cfg.JWTSecret))
+	emailSender := email.NewSMTPSender(cfg.SMTPHost, cfg.SMTPPort, cfg.SMTPUser, cfg.SMTPPassword, cfg.SMTPFrom)
+	authService := service.NewAuthService(
+		postgresRepos.Users,
+		redisRepos.VerifyCode,
+		jwtManager,
+		emailSender,
+		cfg.Logger,
+	)
+	authHandler := handlers.NewAuthHandler(
+		authService,
+		cfg.Logger,
+	)
 
-	http.Handle("/", http.FileServer(http.Dir("./web")))
+	adminService := service.NewAdminService(postgresRepos.Users, postgresRepos.Rooms, redisRepos.Presence, cfg.Logger)
+	adminHandler := handlers.NewAdminHandler(adminService, cfg.Logger)
 
-	http.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
-		ws, err := up.Upgrade(w, r, nil)
-		if err != nil {
-			return
+	mediaGateway := sfu.NewSFU(cfg.Logger)
+	signalingService := service.NewSignalingService(mediaGateway, roomService, cfg.Logger)
+
+	wsHandler := handlers.NewWebSocketHandler(
+		roomService,
+		signalingService,
+		cfg.Logger,
+	)
+
+	authMW  := handlers.AuthMiddleware(jwtManager)
+	adminMW := handlers.AdminMiddleware(jwtManager)
+
+	r := gin.Default()
+
+	r.Static("/static", "./web")
+	r.StaticFile("/", "./web/index.html")
+	r.StaticFile("/login.html", "./web/login.html")
+	r.StaticFile("/register.html", "./web/register.html")
+	r.StaticFile("/meet.html", "./web/meet.html")
+	r.StaticFile("/admin.html", "./web/admin.html")
+	r.StaticFile("/admin.css", "./web/admin.css")
+	r.StaticFile("/admin.js", "./web/admin.js")
+	r.StaticFile("/app.js", "./web/app.js")
+	r.StaticFile("/login.css", "./web/login.css")
+	r.StaticFile("/login.js", "./web/login.js")
+	r.StaticFile("/register.js", "./web/register.js")
+	r.StaticFile("/meet.css", "./web/meet.css")
+	r.StaticFile("/style.css", "./web/style.css")
+	r.StaticFile("/index.js", "./web/index.js")
+
+	r.GET("/ws", authMW, wsHandler.ServeGin)
+
+	auth := r.Group("/auth")
+	auth.POST("/check-email", authHandler.CheckEmail)
+	auth.POST("/send-code", authHandler.SendCode)
+	auth.POST("/verify-code", authHandler.VerifyCode)
+	auth.POST("/register", authHandler.Register)
+	auth.POST("/login", authHandler.Login)
+
+	admin := r.Group("/admin", adminMW)
+	admin.GET("/users", adminHandler.ListUsers)
+	admin.DELETE("/users/:id", adminHandler.DeleteUser)
+	admin.PATCH("/users/:id/role", adminHandler.SetRole)
+	admin.GET("/rooms", adminHandler.ListRooms)
+	admin.DELETE("/rooms/:id", adminHandler.CloseRoom)
+
+	srv := &http.Server{Addr: cfg.Port, Handler: r}
+	go func() {
+		cfg.Logger.Info("server started", zap.String("address", cfg.Port))
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			cfg.Logger.Fatal("server error", zap.Error(err))
 		}
-		defer ws.Close()
+	}()
 
-		peerID := r.URL.Query().Get("client_id")
-		roomID := "room1"
+	<-ctx.Done()
+	cfg.Logger.Info("shutting down server...")
 
-		var peer *sfu.Peer
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 
-		for {
-			_, data, err := ws.ReadMessage()
-			if err != nil {
-				_ = roomService.OnDisconnect(peerID)
-				return
-			}
-
-			var msg sfu.Message
-			if err := json.Unmarshal(data, &msg); err != nil {
-				continue
-			}
-
-			switch msg.Type {
-			case "join":
-				if err = roomService.JoinRoom(roomID, peerID); err != nil {
-					log.Println("service join error:", err)
-					return
-				}
-
-				p, err := s.Join(roomID, peerID, ws)
-				if err != nil {
-					log.Println("join err:", err)
-					return
-				}
-				peer = p
-
-			case "offer":
-				if peer == nil {
-					p, err := s.Join(roomID, peerID, ws)
-					if err != nil {
-						return
-					}
-					peer = p
-				}
-
-				var offer webrtc.SessionDescription
-				_ = json.Unmarshal(msg.Payload, &offer)
-
-				if err := peer.PC.SetRemoteDescription(offer); err != nil {
-					log.Println("setRemote(offer) err:", err)
-					continue
-				}
-
-				answer, err := peer.PC.CreateAnswer(nil)
-				if err != nil {
-					continue
-				}
-				if err := peer.PC.SetLocalDescription(answer); err != nil {
-					continue
-				}
-
-				payload, _ := json.Marshal(answer)
-				sfu.Send(peer, sfu.Message{
-					Type:    "answer",
-					Room:    roomID,
-					From:    "sfu",
-					To:      peerID,
-					Payload: payload,
-				})
-
-			case "answer":
-				if peer == nil {
-					continue
-				}
-				var ans webrtc.SessionDescription
-				_ = json.Unmarshal(msg.Payload, &ans)
-
-				if err := peer.PC.SetRemoteDescription(ans); err != nil {
-					log.Println("setRemote(answer) err:", err)
-					continue
-				}
-				s.OnClientAnswer(roomID, peerID)
-
-			case "candidate":
-				if peer == nil {
-					continue
-				}
-				var c webrtc.ICECandidateInit
-				_ = json.Unmarshal(msg.Payload, &c)
-				_ = peer.PC.AddICECandidate(c)
-			}
-		}
-	})
-
-	log.Println("listening :8080")
-	log.Fatal(http.ListenAndServe(":8080", nil))
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		cfg.Logger.Error("shutdown error", zap.Error(err))
+	}
 }

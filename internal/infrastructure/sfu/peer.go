@@ -3,20 +3,26 @@ package sfu
 import (
 	"sync"
 
-	"github.com/gorilla/websocket"
 	"github.com/pion/webrtc/v3"
+	"github.com/stazoloto/zync/internal/domain"
 )
 
 type Peer struct {
 	ID string
 	PC *webrtc.PeerConnection
-	WS *websocket.Conn
 
-	send chan Message
+	out chan<- domain.SignalMessage
 
 	negMu       sync.Mutex
 	negotiating bool
 	pending     bool
+
+	iceMu             sync.Mutex
+	pendingCandidates []webrtc.ICECandidateInit
+	remoteDescSet     bool
+
+	sendersMu sync.Mutex
+	senders   map[string]*webrtc.RTPSender // relay.trackID → sender
 }
 
 func (p *Peer) beginNegotiation() bool {
@@ -44,9 +50,11 @@ func (p *Peer) markPending() {
 func (p *Peer) takePending() bool {
 	p.negMu.Lock()
 	defer p.negMu.Unlock()
+
 	if p.pending {
 		p.pending = false
 		return true
 	}
+
 	return false
 }

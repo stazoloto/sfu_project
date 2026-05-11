@@ -2,7 +2,7 @@ services:
 
   postgres:
     image: postgres:14
-    container_name: sfu-postgres
+    container_name: zync-postgres
     restart: unless-stopped
     environment:
       POSTGRES_DB: ${POSTGRES_DB}
@@ -17,7 +17,7 @@ services:
       - ./migrations:/docker-entrypoint-initdb.d
   redis:
     image: redis:8.4
-    container_name: sfu-redis
+    container_name: zync-redis
     restart: unless-stopped
     ports:
       - "6379:6379"

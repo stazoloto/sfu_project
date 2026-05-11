@@ -3,13 +3,15 @@ package redis
 import "github.com/redis/go-redis/v9"
 
 type Repositories struct {
-	Presence *PresenceRepo
-	Chat     *PubSubBroker
+	Presence   *PresenceRepo
+	PubSub     *PubSubBroker
+	VerifyCode *VerifyCodeRepo
 }
 
-func New(client *redis.Client, pubsub *redis.PubSub) *Repositories {
+func New(client *redis.Client) *Repositories {
 	return &Repositories{
-		Presence: NewPresenceRepo(client),
-		Chat:     NewPubSubBroker(client, pubsub),
+		Presence:   NewPresenceRepo(client),
+		PubSub:     NewPubSubBroker(client),
+		VerifyCode: NewVerifyCodeRepo(client),
 	}
 }

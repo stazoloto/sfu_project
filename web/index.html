@@ -1,339 +1,44 @@
 <!doctype html>
 <html lang="ru">
 <head>
-  <meta charset="utf-8"/>
-  <title>SFU</title>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Zync — Главная</title>
+  <link rel="stylesheet" href="/style.css" />
 </head>
-
 <body>
+  <div class="home">
+    <header class="home-topbar">
+      <span class="home-brand">Zync.</span>
+      <div class="home-user">
+        <span id="userEmail"></span>
+        <a id="btnRegisterNav" href="/register.html" class="register-nav-btn">Регистрация</a>
+        <button class="logout-btn" id="btnLogout">Выйти</button>
+      </div>
+    </header>
 
-<h2>SFU</h2>
+    <div class="home-body">
+      <div class="home-content">
+        <div class="home-cards">
+          <div class="home-card">
+            <h3>Новая встреча</h3>
+            <p>Создайте комнату и пригласите участников по ссылке</p>
+            <button class="btn-accent" id="btnCreate">Создать встречу</button>
+          </div>
 
-<!-- ---------- LOGIN SCREEN ---------- -->
-<div id="login">
-  <p><b>Введите имя пользователя:</b></p>
-  <input id="name" />
-  <button id="btnJoin">Join</button>
-</div>
-
-<!-- ---------- APP SCREEN ---------- -->
-<div id="app" style="display:none;">
-  <div>
-    <p><b>Local</b></p>
-    <video id="local" autoplay muted playsinline width="320"></video>
+          <div class="home-card">
+            <h3>Войти в комнату</h3>
+            <p>Введите ID комнаты чтобы присоединиться к встрече</p>
+            <div class="field">
+              <input id="roomInput" placeholder="ID комнаты" autocomplete="off" />
+            </div>
+            <button class="btn-outline" id="btnJoin">Войти</button>
+          </div>
+        </div>
+      </div>
+    </div>
   </div>
 
-  <hr/>
-
-  <div>
-    <p><b>Remote</b></p>
-    <div id="remotes"></div>
-  </div>
-
-  <hr/>
-
-  <button id="btnMute">Mute</button>
-  <button id="btnCam">Camera off</button>
-  <button id="btnLeave">Leave</button>
-
-  <p id="status">status: ...</p>
-</div>
-
-<script>
-  const room = "room1";
-
-  const loginDiv = document.getElementById("login");
-  const appDiv = document.getElementById("app");
-
-  const nameInput = document.getElementById("name");
-  const joinBtn = document.getElementById("btnJoin");
-
-  let clientId = null;
-
-  // ---- start on Join click ----
-  joinBtn.onclick = () => {
-    const v = nameInput.value.trim();
-    if (!v) return alert("Введите имя!");
-    clientId = v;
-
-    loginDiv.style.display = "none";
-    appDiv.style.display = "block";
-
-    start(clientId);
-  };
-
-  // allow Enter key
-  nameInput.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") joinBtn.click();
-  });
-
-  // --------------------------------------------------------------------
-  // ------------------------- WEBRTC LOGIC ------------------------------
-  // --------------------------------------------------------------------
-
-  let ws = null;
-  let pc = null;
-  let makingOffer = false;
-  const polite = true;
-  const pendingCandidates = [];
-
-  let localStream = null;
-  let audioEnabled = true;
-  let videoEnabled = true;
-
-  // trackId -> video element
-  const remoteVideos = new Map();
-  const remoteAudios = new Map();
-
-  function logStatus(msg) {
-    document.getElementById("status").textContent = "status: " + msg;
-  }
-
-  function flushCandidates() {
-    if (!pc || !pc.remoteDescription) return;
-    while (pendingCandidates.length) {
-      pc.addIceCandidate(pendingCandidates.shift()).catch(console.warn);
-    }
-  }
-
-  function safePlay(el) {
-    return el.play().catch(() => {
-      console.log("autoplay blocked");
-    });
-  }
-
-  function addRemoteVideo(track) {
-    if (remoteVideos.has(track.id)) return;
-
-    const stream = new MediaStream();
-    stream.addTrack(track);
-
-    const video = document.createElement("video");
-    video.autoplay = true;
-    video.playsInline = true;
-    video.muted = true;
-    video.width = 320;
-    video.srcObject = stream;
-
-    document.getElementById("remotes").appendChild(video);
-    remoteVideos.set(track.id, video);
-
-    safePlay(video);
-
-    // ✅ 1) если поток вообще не стартанул — удалить
-    const emptyTimer = setTimeout(() => {
-      if (!document.body.contains(video)) return;
-      if (video.videoWidth === 0) {
-        console.warn("dropping empty video:", track.id);
-        cleanup();
-      }
-    }, 3000);
-
-    // ✅ 2) если зависло — удалить (призраки)
-    let lastTime = 0;
-    let stuckSeconds = 0;
-
-    const freezeTimer = setInterval(() => {
-      if (!document.body.contains(video)) {
-        clearInterval(freezeTimer);
-        return;
-      }
-
-      if (video.currentTime === lastTime) {
-        stuckSeconds++;
-      } else {
-        stuckSeconds = 0;
-        lastTime = video.currentTime;
-      }
-
-      if (stuckSeconds >= 5) {
-        console.warn("video frozen => removing:", track.id);
-        cleanup();
-      }
-    }, 1000);
-
-    function cleanup() {
-      clearTimeout(emptyTimer);
-      clearInterval(freezeTimer);
-      video.remove();
-      remoteVideos.delete(track.id);
-    }
-
-    track.onended = cleanup;
-  }
-
-  function addRemoteAudio(track) {
-    if (remoteAudios.has(track.id)) return;
-
-    const stream = new MediaStream();
-    stream.addTrack(track);
-
-    const audio = document.createElement("audio");
-    audio.autoplay = true;
-    audio.srcObject = stream;
-    audio.style.display = "none";
-    document.body.appendChild(audio);
-
-    safePlay(audio);
-    remoteAudios.set(track.id, audio);
-
-    track.onended = () => {
-      audio.remove();
-      remoteAudios.delete(track.id);
-    };
-  }
-
-  // controls
-
-  document.getElementById("btnMute").onclick = () => {
-    audioEnabled = !audioEnabled;
-    localStream.getAudioTracks().forEach(t => t.enabled = audioEnabled);
-    document.getElementById("btnMute").textContent = audioEnabled ? "Mute" : "Unmute";
-  };
-
-  document.getElementById("btnCam").onclick = () => {
-    videoEnabled = !videoEnabled;
-    localStream.getVideoTracks().forEach(t => t.enabled = videoEnabled);
-    document.getElementById("btnCam").textContent = videoEnabled ? "Camera off" : "Camera on";
-  };
-
-  document.getElementById("btnLeave").onclick = () => {
-    try { pc?.close(); } catch {}
-    try { ws?.close(); } catch {}
-    location.reload();
-  };
-
-  // main
-  async function start(clientId) {
-    ws = new WebSocket("ws://localhost:8080/ws?client_id=" + encodeURIComponent(clientId));
-
-    ws.onopen = async () => {
-      logStatus("ws connected");
-
-      ws.send(JSON.stringify({type:"join", room, client_id: clientId}));
-
-      pc = new RTCPeerConnection({
-        iceServers: [{ urls: "stun:stun.l.google.com:19302" }]
-      });
-
-      pc.onicecandidate = (e) => {
-        if (!e.candidate) return;
-        ws.send(JSON.stringify({
-          type: "candidate",
-          room,
-          from: clientId,
-          to: "sfu",
-          payload: e.candidate
-        }));
-      };
-
-      pc.onconnectionstatechange = () => {
-        logStatus("pc " + pc.connectionState);
-      };
-
-      pc.ontrack = (e) => {
-        const track = e.track;
-        console.log("ontrack", track.kind, track.id);
-
-        if (track.kind === "audio") addRemoteAudio(track);
-        if (track.kind === "video") addRemoteVideo(track);
-      };
-
-      // local media
-      localStream = await navigator.mediaDevices.getUserMedia({
-        video: { width: 640, height: 360, frameRate: 15 },
-        audio: true
-      });
-
-      document.getElementById("local").srcObject = localStream;
-
-      for (const t of localStream.getTracks()) {
-        pc.addTrack(t, localStream);
-      }
-
-      // bitrate limit
-      const videoSender = pc.getSenders().find(s => s.track && s.track.kind === "video");
-      if (videoSender) {
-        try {
-          const params = videoSender.getParameters();
-          if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
-          params.encodings[0].maxBitrate = 500_000;
-          await videoSender.setParameters(params);
-        } catch (e) {
-          console.warn("setParameters ignored:", e);
-        }
-      }
-
-      // offer
-      try {
-        makingOffer = true;
-        const offer = await pc.createOffer();
-        await pc.setLocalDescription(offer);
-
-        ws.send(JSON.stringify({
-          type: "offer",
-          room,
-          from: clientId,
-          to: "sfu",
-          payload: pc.localDescription
-        }));
-      } finally {
-        makingOffer = false;
-      }
-    };
-
-    ws.onmessage = async (event) => {
-      const msg = JSON.parse(event.data);
-
-      if (msg.type === "offer") {
-        const offer = msg.payload;
-        const offerCollision = makingOffer || pc.signalingState !== "stable";
-
-        if (offerCollision) {
-          if (!polite) return;
-          await pc.setLocalDescription({type:"rollback"});
-        }
-
-        await pc.setRemoteDescription(offer);
-        flushCandidates();
-
-        const answer = await pc.createAnswer();
-        await pc.setLocalDescription(answer);
-
-        ws.send(JSON.stringify({
-          type: "answer",
-          room,
-          from: clientId,
-          to: "sfu",
-          payload: pc.localDescription
-        }));
-        return;
-      }
-
-      if (msg.type === "answer") {
-        const ans = msg.payload;
-        if (pc.signalingState === "have-local-offer") {
-          await pc.setRemoteDescription(ans);
-          flushCandidates();
-        }
-        return;
-      }
-
-      if (msg.type === "candidate") {
-        const cand = msg.payload;
-        if (!pc.remoteDescription) {
-          pendingCandidates.push(cand);
-          return;
-        }
-        await pc.addIceCandidate(cand).catch(console.warn);
-        return;
-      }
-    };
-
-    ws.onclose = () => logStatus("ws closed");
-    ws.onerror = () => logStatus("ws error");
-  }
-</script>
-
+  <script src="/index.js"></script>
 </body>
 </html>

@@ -5,58 +5,62 @@ import (
 	"fmt"
 
 	"github.com/redis/go-redis/v9"
+	"github.com/stazoloto/zync/internal/repository"
 )
 
 type PubSubBroker struct {
 	client *redis.Client
-	ctx   context.Context
-	pubsub *redis.PubSub
 }
 
-func NewPubSubBroker(client *redis.Client, pubsub *redis.PubSub) *PubSubBroker {
-	return &PubSubBroker{
-		client: client,
-		ctx:   context.Background(),
-		pubsub: pubsub,
-	}
+type ChatSubscription struct {
+	pubsub *redis.PubSub
+	ch     chan []byte
+}
+
+func NewPubSubBroker(client *redis.Client) *PubSubBroker {
+	return &PubSubBroker{client: client}
 }
 
 // Publish публикует сообщение в канал Redis для указанного roomID.
-func (b *PubSubBroker) Publish(roomID, payload []byte) error {
+func (b *PubSubBroker) Publish(ctx context.Context, roomID string, payload []byte) error {
 	roomKey := fmt.Sprintf("chat:room:%s", roomID)
-	if err := b.client.Publish(b.ctx, roomKey, payload).Err(); err != nil {
+	if err := b.client.Publish(ctx, roomKey, payload).Err(); err != nil {
 		return err
 	}
 	return nil
 }
 
 // Subscribe подписывается на канал Redis для указанного roomID и возвращает канал для получения сообщений.
-func (b *PubSubBroker) Subscribe(roomID string) (<-chan []byte, error) {
+func (b *PubSubBroker) Subscribe(ctx context.Context, roomID string) (repository.ChatSubscription, error) {
 	roomKey := fmt.Sprintf("chat:room:%s", roomID)
-	if err := b.pubsub.Subscribe(b.ctx, roomKey); err != nil {
-		return nil, err
-	}
+	pubsub := b.client.Subscribe(ctx, roomKey)
 
-	_, err := b.pubsub.Receive(b.ctx)
+	_, err := pubsub.Receive(ctx)
 	if err != nil {
 		return nil, err
 	}
 
 	ch := make(chan []byte)
+
+	go func () {
+		<-ctx.Done()
+		pubsub.Close()
+	}()
+
 	go func() {
 		defer close(ch)
-		for msg := range b.pubsub.Channel() {
+		for msg := range pubsub.Channel() {
 			ch <- []byte(msg.Payload)
 		}
 	}()
 
-	return ch, nil
+	return &ChatSubscription{pubsub: pubsub, ch: ch}, nil
 }
 
-func (b *PubSubBroker) Close() error {
-	if b.pubsub != nil {
-		return b.client.Close()
-	}
+func (s *ChatSubscription) Channel() <-chan []byte {
+	return s.ch
+}
 
-	return nil
+func (s *ChatSubscription) Close() error {
+	return s.pubsub.Close()
 }
